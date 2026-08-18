@@ -1,0 +1,299 @@
+_startcode_fail() {
+  echo "[error] $1" >&2
+  return 1
+}
+
+run_local() {
+  echo "[run] $*"
+  "$@" || return 1
+}
+
+_startcode_truthy() {
+  case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes|y|on) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+startcode_main() {
+  STARTCODE_PATH="${BASH_SOURCE[0]:-$0}"
+  STARTCODE_DIR="$(cd "$(dirname "${STARTCODE_PATH}")" && pwd)"
+  REPO_ROOT="$(cd "${STARTCODE_DIR}/.." && pwd)"
+
+  cd "${REPO_ROOT}" || { _startcode_fail "failed to cd to repo root: ${REPO_ROOT}"; return 1; }
+
+  if [ -f "${REPO_ROOT}/.venv/bin/activate" ]; then
+    source "${REPO_ROOT}/.venv/bin/activate"
+    PYTHON_CMD=("${REPO_ROOT}/.venv/bin/python")
+  else
+    PYTHON_BIN="${PYTHON_BIN:-$(command -v python3 || command -v python || true)}"
+    if [ -z "${PYTHON_BIN}" ]; then
+      _startcode_fail "missing ${REPO_ROOT}/.venv/bin/activate and no python found on PATH"
+      return 1
+    fi
+    echo "[warn] missing ${REPO_ROOT}/.venv/bin/activate; using ${PYTHON_BIN}"
+    PYTHON_CMD=("${PYTHON_BIN}")
+  fi
+
+  STARTCODE_STAGE="${STARTCODE_STAGE:-${RUN_STAGE:-all}}"
+  STARTCODE_STAGE="$(printf '%s' "${STARTCODE_STAGE}" | tr '[:upper:]' '[:lower:]')"
+  if _startcode_truthy "${STARTCODE_SKIP_CACHE:-0}"; then
+    case "${STARTCODE_STAGE}" in
+      all) STARTCODE_STAGE=sft ;;
+      all_grpo) STARTCODE_STAGE=sft_grpo ;;
+      cache) STARTCODE_STAGE=check_cache ;;
+    esac
+  fi
+  case "${STARTCODE_STAGE}" in
+    all|all_grpo|cache|check_cache|sft|grpo|sft_grpo) ;;
+    *)
+      _startcode_fail "unsupported STARTCODE_STAGE=${STARTCODE_STAGE}. Use one of: all, all_grpo, cache, check_cache, sft, grpo, sft_grpo."
+      return 1
+      ;;
+  esac
+  STARTCODE_NEEDS_CUDA=1
+  case "${STARTCODE_STAGE}" in
+    cache|check_cache) STARTCODE_NEEDS_CUDA=0 ;;
+  esac
+
+  if [ "${STARTCODE_NEEDS_CUDA}" -eq 1 ]; then
+    if ! "${PYTHON_CMD[@]}" -c "import torch, sys; ok=torch.cuda.is_available(); print(f'[info] torch={torch.__version__} cuda_available={ok} cuda={torch.version.cuda} devices={torch.cuda.device_count()}'); sys.exit(0 if ok else 1)"; then
+      _startcode_fail "CUDA is not available in ${PYTHON_CMD[*]}. Install/use a CUDA-enabled PyTorch environment before training."
+      return 1
+    fi
+  else
+    "${PYTHON_CMD[@]}" -c "import torch; print(f'[info] torch={torch.__version__} cuda_available={torch.cuda.is_available()} cuda={torch.version.cuda} devices={torch.cuda.device_count()}')"
+  fi
+
+  # default: fast PMB subset = sampled gold + all hard + stratified non-gold.
+  # If PMB_* paths are already set, keep them; this makes migrated Docker runs
+  # and ad-hoc subset experiments use the caller-provided dataset.
+  if [ -n "${PMB_TRAIN_PATH:-}" ] && [ -n "${PMB_DEV_PATH:-}" ] && [ -n "${PMB_TEST_PATH:-}" ]; then
+    echo "[info] using PMB paths from existing environment"
+  else
+    PMB_SUBSET_ENV="${PMB_SUBSET_ENV:-${REPO_ROOT}/artifacts/train_subsets/pmb_subset_g5000_s700_c300_b150_hardall/configs/subset.env}"
+    if [ ! -f "${PMB_SUBSET_ENV}" ]; then
+      _startcode_fail "missing PMB subset config: ${PMB_SUBSET_ENV}. Set PMB_TRAIN_PATH/PMB_DEV_PATH/PMB_TEST_PATH or PMB_SUBSET_ENV."
+      return 1
+    fi
+    echo "[info] sourcing PMB subset config: ${PMB_SUBSET_ENV}"
+    source "${PMB_SUBSET_ENV}"
+  fi
+
+  # optional alternatives:
+  # source "${REPO_ROOT}/artifacts/hard_case_datasets/pmb_gold_hard/configs/mixed.env"
+  # source "${REPO_ROOT}/artifacts/hard_case_datasets/pmb_gold_hard/configs/hard_only.env"
+
+  for p in "${PMB_TRAIN_PATH:-}" "${PMB_DEV_PATH:-}" "${PMB_TEST_PATH:-}"; do
+    [ -f "${p}" ] || { _startcode_fail "missing PMB data file: ${p}"; return 1; }
+  done
+
+  if [ -z "${HF_TOKEN:-}" ]; then
+    echo "[warn] HF_TOKEN is empty. Public Qwen checkpoints may still work, but authenticated download is safer."
+  fi
+
+  if [ -z "${WANDB_PROJECT:-}" ]; then
+    export WANDB_PROJECT=compositional-pref-lambda-drt
+  fi
+  if [ -z "${WANDB_ENTITY:-}" ]; then
+    export WANDB_ENTITY=
+  fi
+
+  # lock shared-cache selection to the currently sourced PMB_* files
+  export AUTO_RESOLVE_SHARED_CACHE_KEY_FROM_LOCAL_DATA=1
+
+  # decision guard setup
+  export SEED="${SEED:-42}"
+  export DECISION_STEPS_GUARD_MODE="${DECISION_STEPS_GUARD_MODE:-none}"
+  export DECISION_NO_PROGRESS_GUARD_ENABLED="${DECISION_NO_PROGRESS_GUARD_ENABLED:-1}"
+  export DECISION_NO_PROGRESS_MAX_REPEAT_VISITS="${DECISION_NO_PROGRESS_MAX_REPEAT_VISITS:-1}"
+  export DECISION_NO_PROGRESS_MAX_STALL_STEPS="${DECISION_NO_PROGRESS_MAX_STALL_STEPS:-1}"
+  export CANDIDATE_ORDER_RANDOMIZE="${CANDIDATE_ORDER_RANDOMIZE:-1}"
+  export CANDIDATE_ORDER_SEED="${CANDIDATE_ORDER_SEED:-42}"
+
+  # tokenizer / batching
+  export TOKENIZERS_PARALLELISM=false
+  export LAMBDA_DRT_CKPT_ROOT="${LAMBDA_DRT_CKPT_ROOT:-${REPO_ROOT}/artifacts/lambda_drt_runtime/cache}"
+  export HF_HOME="${HF_HOME:-${REPO_ROOT}/artifacts/lambda_drt_runtime/hf}"
+  export TORCH_HOME="${TORCH_HOME:-${REPO_ROOT}/artifacts/lambda_drt_runtime/torch}"
+  export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+  export SFT_LENGTH_AWARE_BATCHING="${SFT_LENGTH_AWARE_BATCHING:-1}"
+  export SFT_BUCKET_MULT="${SFT_BUCKET_MULT:-64}"
+  export SFT_EVAL_BATCH="${SFT_EVAL_BATCH:-8}"
+  export GRPO_LENGTH_AWARE_BATCHING="${GRPO_LENGTH_AWARE_BATCHING:-1}"
+  export GRPO_BUCKET_MULT="${GRPO_BUCKET_MULT:-64}"
+  export PMB_DEV_FIXED_SAMPLE_ROWS="${PMB_DEV_FIXED_SAMPLE_ROWS:-256}"
+  export PMB_DEV_FIXED_SAMPLE_SEED="${PMB_DEV_FIXED_SAMPLE_SEED:-42}"
+  export DEV_DECISION_EVAL_MAX_POINTS="${DEV_DECISION_EVAL_MAX_POINTS:-0}"
+  export DEV_TRAJ_EVAL_MAX_EXAMPLES="${DEV_TRAJ_EVAL_MAX_EXAMPLES:-128}"
+  export EVAL_SUBSET_SEED="${EVAL_SUBSET_SEED:-42}"
+  export EXPORT_METRIC_HISTORY="${EXPORT_METRIC_HISTORY:-1}"
+  export CHECK_CACHE_REQUIRE_NO_ZERO_GOLD="${CHECK_CACHE_REQUIRE_NO_ZERO_GOLD:-1}"
+  export CHECK_CACHE_LOCAL_DATA_MATCH="${CHECK_CACHE_LOCAL_DATA_MATCH:-1}"
+  export STRICT_CACHE_HIT_ROW_COUNTS="${STRICT_CACHE_HIT_ROW_COUNTS:-1}"
+  export CACHE_FAIL_ON_GOLD_TRUNCATION="${CACHE_FAIL_ON_GOLD_TRUNCATION:-1}"
+  export SFT_CHECKPOINT_SEED_STRICT="${SFT_CHECKPOINT_SEED_STRICT:-1}"
+  export GRPO_REF_SEED="${GRPO_REF_SEED:-${SEED}}"
+  export GRPO_REF_REQUIRE_CACHE_MATCH="${GRPO_REF_REQUIRE_CACHE_MATCH:-1}"
+  export REQUIRE_COMPLETE_CHECKPOINT_RUNS="${REQUIRE_COMPLETE_CHECKPOINT_RUNS:-1}"
+  export REQUIRE_RAW_EVAL_EXAMPLES="${REQUIRE_RAW_EVAL_EXAMPLES:-1}"
+  export TRAJ_REQUIRE_GOLD_REPLAY="${TRAJ_REQUIRE_GOLD_REPLAY:-1}"
+
+  # qwen3.5 torch-fallback micro-batch floor when fast-path is unavailable
+  # actual usable batch is autotuned from the requested value down to this floor
+  export BASE_MODEL="${BASE_MODEL:-Qwen/Qwen3.5-0.8B-Base}"
+  export QWEN35_FALLBACK_MICRO_BATCH="${QWEN35_FALLBACK_MICRO_BATCH:-1}"
+
+  # wandb logging granularity
+  export SFT_WANDB_LOG_EVERY_STEPS="${SFT_WANDB_LOG_EVERY_STEPS:-20}"
+  export SFT_WANDB_LOG_EVERY_UPDATES="${SFT_WANDB_LOG_EVERY_UPDATES:-1}"
+  export GRPO_WANDB_LOG_EVERY_STEPS="${GRPO_WANDB_LOG_EVERY_STEPS:-10}"
+
+  STARTCODE_SHARED_CACHE_KEY="${STARTCODE_SHARED_CACHE_KEY:-${SHARED_CACHE_KEY:-}}"
+  SFT_EPOCHS="${SFT_EPOCHS:-4}"
+  SFT_BATCH_SIZE="${SFT_BATCH_SIZE:-8}"
+  SFT_MAX_EXAMPLES="${SFT_MAX_EXAMPLES:-0}"
+  export GRPO_EPOCHS="${GRPO_EPOCHS:-5}"
+
+  export PMB_DEV_PATH_ORIG="${PMB_DEV_PATH}"
+  if [ "${PMB_DEV_FIXED_SAMPLE_ROWS}" -gt 0 ]; then
+    PMB_DEV_SAMPLE_PATH="$(dirname "${PMB_DEV_PATH_ORIG}")/dev.fixed_n${PMB_DEV_FIXED_SAMPLE_ROWS}_s${PMB_DEV_FIXED_SAMPLE_SEED}.jsonl"
+    if ! "${PYTHON_CMD[@]}" "${REPO_ROOT}/src/fixed_jsonl_sampler.py" \
+      --input "${PMB_DEV_PATH_ORIG}" \
+      --output "${PMB_DEV_SAMPLE_PATH}" \
+      --max-rows "${PMB_DEV_FIXED_SAMPLE_ROWS}" \
+      --seed "${PMB_DEV_FIXED_SAMPLE_SEED}"; then
+      _startcode_fail "failed to create fixed dev sample at ${PMB_DEV_SAMPLE_PATH}"
+      return 1
+    fi
+    export PMB_DEV_PATH="${PMB_DEV_SAMPLE_PATH}"
+  fi
+
+  echo "[info] repo_root=${REPO_ROOT}"
+  echo "[info] model=${BASE_MODEL}"
+  echo "[info] dataset=pmb"
+  echo "[info] train=${PMB_TRAIN_PATH}"
+  echo "[info] dev_orig=${PMB_DEV_PATH_ORIG}"
+  echo "[info] dev=${PMB_DEV_PATH}"
+  echo "[info] test=${PMB_TEST_PATH}"
+  echo "[info] ckpt_root=${LAMBDA_DRT_CKPT_ROOT}"
+  echo "[info] hf_home=${HF_HOME}"
+  echo "[info] candidate_order_randomize=${CANDIDATE_ORDER_RANDOMIZE} seed=${CANDIDATE_ORDER_SEED}"
+  echo "[info] sft_eval_batch=${SFT_EVAL_BATCH}"
+  echo "[info] dev_fixed_sample_rows=${PMB_DEV_FIXED_SAMPLE_ROWS} seed=${PMB_DEV_FIXED_SAMPLE_SEED}"
+  echo "[info] dev_decision_eval_max_points=${DEV_DECISION_EVAL_MAX_POINTS}"
+  echo "[info] dev_traj_eval_max_examples=${DEV_TRAJ_EVAL_MAX_EXAMPLES}"
+  echo "[info] export_metric_history=${EXPORT_METRIC_HISTORY}"
+  echo "[info] startcode_stage=${STARTCODE_STAGE}"
+  echo "[info] sft_epochs=${SFT_EPOCHS} sft_batch_size=${SFT_BATCH_SIZE} sft_max_examples=${SFT_MAX_EXAMPLES}"
+  echo "[info] grpo_epochs=${GRPO_EPOCHS} grpo_group_size=${GRPO_GROUP_SIZE:-default} grpo_update_mode=${GRPO_UPDATE_MODE:-default}"
+  if [ -n "${STARTCODE_SHARED_CACHE_KEY:-}" ]; then
+    echo "[info] shared_cache_key=${STARTCODE_SHARED_CACHE_KEY}"
+  else
+    echo "[info] shared_cache_key=auto"
+  fi
+  if [ -n "${SFT_REF_BEST_DIR:-}" ]; then
+    echo "[info] sft_warm_start=${SFT_REF_BEST_DIR}"
+  fi
+  if [ -n "${WANDB_API_KEY:-}" ]; then
+    echo "[info] wandb=online project=${WANDB_PROJECT} entity=${WANDB_ENTITY:-<default>}"
+  else
+    echo "[warn] wandb=disabled because WANDB_API_KEY is empty (project=${WANDB_PROJECT}, entity=${WANDB_ENTITY:-<default>})"
+  fi
+
+  COMMON_RUN_ARGS=(--dataset pmb)
+  if [ "${SFT_MAX_EXAMPLES}" -gt 0 ]; then
+    COMMON_RUN_ARGS+=(--sft-max-examples "${SFT_MAX_EXAMPLES}")
+  fi
+  if [ -n "${STARTCODE_SHARED_CACHE_KEY:-}" ]; then
+    COMMON_RUN_ARGS+=(--shared-cache-key "${STARTCODE_SHARED_CACHE_KEY}")
+  fi
+
+  run_cache_build_stage() {
+    # Build both SFT and GRPO caches from the current local PMB_* files.
+    # This can be very expensive on a cache miss; use STARTCODE_STAGE=sft on
+    # the 5080 host when a verified cache was migrated.
+    BUILD_CACHE_ARGS=(-m src.lambda_DRT --cmd build_cache "${COMMON_RUN_ARGS[@]}")
+    if ! run_local "${PYTHON_CMD[@]}" "${BUILD_CACHE_ARGS[@]}"; then
+      _startcode_fail "command failed: ${PYTHON_CMD[*]} ${BUILD_CACHE_ARGS[*]}"
+      return 1
+    fi
+  }
+
+  run_cache_check_stage() {
+    if [ -z "${CHECK_CACHE_REQUIRE_GRPO+x}" ]; then
+      case "${STARTCODE_STAGE}" in
+        sft) export CHECK_CACHE_REQUIRE_GRPO=0 ;;
+        *) export CHECK_CACHE_REQUIRE_GRPO=1 ;;
+      esac
+    fi
+    CHECK_CACHE_ARGS=(-m src.lambda_DRT --cmd check_cache "${COMMON_RUN_ARGS[@]}")
+    if ! run_local "${PYTHON_CMD[@]}" "${CHECK_CACHE_ARGS[@]}"; then
+      _startcode_fail "command failed: ${PYTHON_CMD[*]} ${CHECK_CACHE_ARGS[*]}"
+      return 1
+    fi
+  }
+
+  run_sft_stage() {
+    SFT_RUN_ARGS=(-m src.lambda_DRT --cmd sft "${COMMON_RUN_ARGS[@]}" --sft-epochs "${SFT_EPOCHS}" --sft-batch-size "${SFT_BATCH_SIZE}")
+    if [ -n "${SFT_REF_BEST_DIR:-}" ]; then
+      SFT_RUN_ARGS+=(--ref-best-dir "${SFT_REF_BEST_DIR}")
+    fi
+    if ! run_local "${PYTHON_CMD[@]}" "${SFT_RUN_ARGS[@]}"; then
+      _startcode_fail "command failed: ${PYTHON_CMD[*]} ${SFT_RUN_ARGS[*]}"
+      return 1
+    fi
+  }
+
+  run_grpo_stage() {
+    GRPO_RUN_ARGS=(-m src.lambda_DRT --cmd grpo "${COMMON_RUN_ARGS[@]}")
+    if [ -n "${GRPO_REF_BEST_DIR:-}" ]; then
+      GRPO_RUN_ARGS+=(--ref-best-dir "${GRPO_REF_BEST_DIR}")
+    fi
+    if [ -n "${GRPO_GROUP_SIZE:-}" ]; then
+      GRPO_RUN_ARGS+=(--grpo-group-size "${GRPO_GROUP_SIZE}")
+    fi
+    if [ -n "${GRPO_UPDATE_MODE:-}" ]; then
+      GRPO_RUN_ARGS+=(--grpo-update-mode "${GRPO_UPDATE_MODE}")
+    fi
+    if ! run_local "${PYTHON_CMD[@]}" "${GRPO_RUN_ARGS[@]}"; then
+      _startcode_fail "command failed: ${PYTHON_CMD[*]} ${GRPO_RUN_ARGS[*]}"
+      return 1
+    fi
+  }
+
+  case "${STARTCODE_STAGE}" in
+    cache)
+      run_cache_build_stage || return 1
+      ;;
+    check_cache)
+      run_cache_check_stage || return 1
+      ;;
+    sft)
+      run_cache_check_stage || return 1
+      run_sft_stage || return 1
+      ;;
+    grpo)
+      run_cache_check_stage || return 1
+      run_grpo_stage || return 1
+      ;;
+    sft_grpo)
+      run_cache_check_stage || return 1
+      run_sft_stage || return 1
+      run_grpo_stage || return 1
+      ;;
+    all)
+      run_cache_build_stage || return 1
+      run_cache_check_stage || return 1
+      run_sft_stage || return 1
+      ;;
+    all_grpo)
+      run_cache_build_stage || return 1
+      run_cache_check_stage || return 1
+      run_sft_stage || return 1
+      run_grpo_stage || return 1
+      ;;
+  esac
+}
+
+startcode_main "$@" || return 1 2>/dev/null || exit 1

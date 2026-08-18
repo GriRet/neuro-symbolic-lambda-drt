@@ -1,0 +1,19 @@
+.git
+.agents
+.codex
+.venv
+.vscode
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Large/generated project artifacts are copied or mounted separately.
+artifacts/
+datalake/
+logs/
+backups/
+tools/
+

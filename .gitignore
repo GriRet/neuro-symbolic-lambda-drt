@@ -1,0 +1,6 @@
+tools/
+datalake/
+logs/
+__pycache__/
+artifacts/
+.vscode/
